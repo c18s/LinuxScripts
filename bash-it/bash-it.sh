@@ -1,6 +1,6 @@
 #!/bin/sh
 # linuxscripts-bootstrap-api: 2
-# Debian 13: first-install Bash-it without replacing existing shell settings.
+# Debian 13: install Bash-it and apply prompt fixes without replacing shell settings.
 set -eu
 
 die() { printf '%s\n' "bash-it: $*" >&2; exit 1; }
@@ -80,23 +80,13 @@ valid_checkout() {
     [ -f "$checkout/bash_it.sh" ] && [ ! -L "$checkout/bash_it.sh" ] &&
     git -C "$checkout" rev-parse --is-inside-work-tree >/dev/null 2>&1
 }
-if [ -e "$checkout" ]; then
-    valid_checkout || die "An incomplete or unexpected checkout exists at $checkout; inspect it before retrying."
-    has_source_hook || die 'An existing Bash-it checkout has no recognized startup source hook. Complete that setup manually or move the checkout aside; existing files have been preserved.'
-    printf 'Bash-it is already installed for %s; preserving configuration and theme.\n' "$USER"
-    exit 0
-fi
-if has_source_hook; then
-    die 'A Bash-it startup hook exists but its checkout is missing. Inspect this partial setup before retrying.'
-fi
-
 [ ! -L "$lock_file" ] || die "Refusing a symlink at $lock_file"
 if [ -e "$lock_file" ]; then
     [ -f "$lock_file" ] || die "Unexpected lock path: $lock_file"
 fi
 exec 9> "$lock_file"
 flock -n 9 || die 'Another Bash-it installation is active.'
-clone_stage= backup_stage= rc_stage= login_stage=
+clone_stage= backup_stage= rc_stage= login_stage= theme_stage= theme_backup_stage=
 cleanup() {
     status=$?
     trap - 0 HUP INT TERM
@@ -105,13 +95,76 @@ cleanup() {
     done
     [ -z "$rc_stage" ] || rm -f -- "$rc_stage"
     [ -z "$login_stage" ] || rm -f -- "$login_stage"
+    [ -z "$theme_stage" ] || rm -f -- "$theme_stage"
+    [ -z "$theme_backup_stage" ] || rm -f -- "$theme_backup_stage"
     exit "$status"
 }
 trap cleanup 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-[ ! -e "$checkout" ] && [ ! -L "$checkout" ] || die 'The checkout appeared while acquiring the lock; rerun the helper.'
+
+fix_bobby_battery_spacing() {
+    bobby_dir=$checkout/themes/bobby
+    bobby_file=$bobby_dir/bobby.theme.bash
+    [ ! -L "$checkout/themes" ] && [ ! -L "$bobby_dir" ] && [ ! -L "$bobby_file" ] ||
+        die 'Refusing a symlink in the Bobby theme path.'
+    [ -e "$bobby_file" ] || return 0
+    [ -f "$bobby_file" ] || die 'The Bobby theme must be a regular file.'
+    theme_stage=$(mktemp "$bobby_dir/.bobby.theme.XXXXXX")
+    cp -p -- "$bobby_file" "$theme_stage"
+    # Match only the known upstream line; preserve custom/previously fixed code.
+    if awk '
+        {
+            line = $0
+            sub(/^[[:space:]]*/, "", line)
+            sub(/[[:space:]]*$/, "", line)
+            if (line == "PS1=\"\\n$(battery_char) $(__bobby_clock)\"") {
+                indent = $0
+                sub(/[^[:space:]].*$/, "", indent)
+                print indent "local __bobby_battery"
+                print indent "__bobby_battery=$(battery_char) || __bobby_battery="
+                print indent "PS1=\"\\n${__bobby_battery:+${__bobby_battery} }$(__bobby_clock)\""
+                changed = 1
+                next
+            }
+            print
+        }
+        END { if (!changed) exit 3 }
+    ' "$bobby_file" > "$theme_stage"; then
+        /bin/bash -n "$theme_stage" || die 'The patched Bobby theme failed syntax validation.'
+    else
+        patch_status=$?
+        rm -f -- "$theme_stage"
+        theme_stage=
+        [ "$patch_status" -eq 3 ] || die 'Could not prepare the Bobby theme spacing fix.'
+        return 0
+    fi
+    bobby_backup=$bobby_file.before-bootstrap
+    if [ -e "$bobby_backup" ] || [ -L "$bobby_backup" ]; then
+        [ -f "$bobby_backup" ] && [ ! -L "$bobby_backup" ] || die 'The Bobby theme backup must be a regular file.'
+    else
+        theme_backup_stage=$(mktemp "$bobby_dir/.bobby.backup.XXXXXX")
+        cp -p -- "$bobby_file" "$theme_backup_stage"
+        ln -- "$theme_backup_stage" "$bobby_backup"
+        rm -f -- "$theme_backup_stage"
+        theme_backup_stage=
+    fi
+    mv -f -- "$theme_stage" "$bobby_file"
+    theme_stage=
+    printf '%s\n' 'Fixed Bobby prompt spacing when the battery display is hidden.'
+}
+
+if [ -e "$checkout" ]; then
+    valid_checkout || die "An incomplete or unexpected checkout exists at $checkout; inspect it before retrying."
+    has_source_hook || die 'An existing Bash-it checkout has no recognized startup source hook. Complete that setup manually or move the checkout aside; existing files have been preserved.'
+    fix_bobby_battery_spacing
+    printf 'Bash-it is already installed for %s; preserving configuration and theme selection.\n' "$USER"
+    exit 0
+fi
+if has_source_hook; then
+    die 'A Bash-it startup hook exists but its checkout is missing. Inspect this partial setup before retrying.'
+fi
 
 # Keep a single, complete backup before the first change to startup files.
 if [ -e "$backup_dir" ]; then
@@ -133,6 +186,7 @@ git clone --depth=1 https://github.com/Bash-it/bash-it.git "$clone_stage/reposit
 mv -- "$clone_stage/repository" "$checkout"
 valid_checkout || die 'The new checkout is incomplete; inspect it before retrying.'
 HOME=$target_home /bin/bash "$checkout/install.sh" --silent --no-modify-config
+fix_bobby_battery_spacing
 
 config_file=$target_home/.bashrc
 rc_stage=$(mktemp "$target_home/.bashrc.bootstrap.XXXXXX")
